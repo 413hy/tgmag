@@ -19,6 +19,7 @@ from app.db.models import (
     LoginEmailProtectionEvent,
     LoginEmailWhitelist,
     PrivacySettings,
+    ScheduledMessage,
     ServiceMessage,
     SpamCheck,
     TgAccount,
@@ -68,6 +69,20 @@ def _seed_account_graph(session: Session, account_id: int, job_id: int) -> None:
     session.add(Job(id=job_id, type="send", params_json={"accounts": [account_id]}))
     session.add(JobItem(job_id=job_id, account_id=account_id, status="pending"))
     session.add(
+        ScheduledMessage(
+            account_id=account_id,
+            target_ref="@target",
+            message_text="scheduled",
+            schedule_type="once",
+            timezone="Asia/Shanghai",
+            next_run_at=datetime.now(UTC),
+            is_enabled=True,
+            status="scheduled",
+            run_count=0,
+            failure_count=0,
+        )
+    )
+    session.add(
         AuditLog(
             action="account_test",
             entity_type="account",
@@ -89,6 +104,7 @@ def test_account_deletion_removes_only_the_selected_account_graph() -> None:
         LoginEmailWhitelist,
         ServiceMessage,
         LoginEmailProtectionEvent,
+        ScheduledMessage,
         JobItem,
     )
 

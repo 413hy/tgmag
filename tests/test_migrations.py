@@ -12,6 +12,7 @@ def test_initial_migration_matches_incremental_history() -> None:
     )
     eighth = Path("alembic/versions/0008_account_login_email_window.py").read_text(encoding="utf-8")
     ninth = Path("alembic/versions/0009_temp_mail_messages.py").read_text(encoding="utf-8")
+    tenth = Path("alembic/versions/0010_scheduled_messages.py").read_text(encoding="utf-8")
     assert 'sa.Column("text", sa.Text()' not in initial
     assert "uq_service_account_message" in initial
     assert 'op.add_column("service_messages"' in second
@@ -29,3 +30,7 @@ def test_initial_migration_matches_incremental_history() -> None:
     assert '"temp_mail_messages"' in ninth
     assert 'sa.PrimaryKeyConstraint("id", "to"' in ninth
     assert '"received_at"' in ninth
+    assert '"scheduled_messages"' in tenth
+    assert 'ondelete="CASCADE"' in tenth
+    assert '"next_run_at"' in tenth
+    assert '"0010_scheduled_msgs"' in tenth

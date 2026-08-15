@@ -11,6 +11,7 @@ from telethon.errors import (
 )
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import (
+    CheckChatInviteRequest,
     ForwardMessagesRequest,
     GetMessagesViewsRequest,
     ImportChatInviteRequest,
@@ -51,7 +52,18 @@ async def resolve_target_entity(pool: ClientPool, account_id: int, target: str):
 
 async def send_message(pool: ClientPool, account_id: int, target: str, text: str) -> dict[str, int]:
     client = await pool.get_client(account_id)
-    entity = await resolve_target_entity(pool, account_id, target)
+    invite_hash = telegram_invite_hash(target)
+    if invite_hash:
+        join_result = await subscribe(pool, account_id, target)
+        if join_result.get("status") == "request_sent":
+            raise ValueError("该私密群需要管理员审批，入群获批后才能发送定时消息")
+        invite = await client(CheckChatInviteRequest(invite_hash))
+        chat = getattr(invite, "chat", None)
+        if chat is None:
+            raise ValueError("私密群邀请链接暂时无法解析，请确认账号已经成功入群")
+        entity = await client.get_input_entity(chat)
+    else:
+        entity = await resolve_target_entity(pool, account_id, target)
     msg = await client.send_message(entity, text)
     return {"message_id": msg.id}
 

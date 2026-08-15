@@ -8,7 +8,7 @@ import tempfile
 import time
 import urllib.request
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +39,7 @@ from app.db.models import (
     LoginEmailProtectionEvent,
     PrivacySettings,
     RateLimit,
+    ScheduledMessage,
     ServiceMessage,
     SpamCheck,
     TgAccount,
@@ -58,8 +59,22 @@ from app.services.login_email_protection import (
 from app.services.pagination import ACCOUNT_PAGE_SIZE, account_page_window
 from app.services.qr_code import login_qr_png
 from app.services.rate_limit import RateGate, get_rate, validate_rate_values
+from app.services.scheduled_messages import (
+    DEFAULT_TIMEZONE,
+    ScheduleConfiguration,
+    ScheduledMessageRunner,
+    aware_utc,
+    next_daily_run,
+    parse_schedule_configuration,
+    validate_message_text,
+)
 from app.services.security_health import SecurityHealthReport, run_security_health_check
-from app.services.targets import canonicalize_target_ref, require_allowed_target
+from app.services.targets import (
+    canonicalize_target_ref,
+    is_allowed_target,
+    require_allowed_target,
+    telegram_invite_hash,
+)
 from app.services.temp_mail import store_temp_mail_payload
 from app.tg import account_ops, batch_ops
 from app.tg.client_pool import ClientPool
@@ -1619,6 +1634,312 @@ async def api_rate_update(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "message": "速率配置已更新"})
 
 
+def scheduled_message_payload(
+    row: ScheduledMessage,
+    account: TgAccount | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "account_id": row.account_id,
+        "account_label": (
+            " ".join(
+                part for part in [account.first_name, account.last_name] if part
+            )
+            if account
+            else ""
+        )
+        or (f"@{account.username}" if account and account.username else "")
+        or (account.phone_masked if account else ""),
+        "target_ref": row.target_ref,
+        "message_text": row.message_text,
+        "schedule_type": row.schedule_type,
+        "timezone": row.timezone,
+        "interval_minutes": row.interval_minutes,
+        "daily_time": row.daily_time,
+        "next_run_at": row.next_run_at.isoformat(),
+        "is_enabled": row.is_enabled,
+        "status": row.status,
+        "last_run_at": row.last_run_at.isoformat() if row.last_run_at else None,
+        "last_message_id": row.last_message_id,
+        "last_error": row.last_error,
+        "run_count": row.run_count,
+        "failure_count": row.failure_count,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+async def validate_scheduled_message_input(
+    session: AsyncSession,
+    data: dict[str, Any],
+) -> tuple[TgAccount, str, str, ScheduleConfiguration]:
+    try:
+        account_id = int(data.get("account_id"))
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="请选择有效账号") from exc
+    account = await session.get(TgAccount, account_id)
+    if account is None:
+        raise web.HTTPBadRequest(text="账号不存在")
+    active_session = await session.scalar(
+        select(TgSession.id).where(
+            TgSession.account_id == account_id,
+            TgSession.is_active.is_(True),
+        )
+    )
+    if active_session is None:
+        raise web.HTTPBadRequest(text="该账号没有可用 Session")
+    try:
+        target_ref = canonicalize_target_ref(str(data.get("target_ref") or ""))
+        message_text = validate_message_text(data.get("message_text"))
+        configuration = parse_schedule_configuration(data)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    if not await is_allowed_target(session, target_ref):
+        if not bool(data.get("authorize_target")):
+            raise web.HTTPBadRequest(
+                text="目标不在授权列表中；请勾选“同时授权该目标”或先在设置中添加"
+            )
+        target_type = (
+            "group"
+            if telegram_invite_hash(target_ref)
+            else "bot"
+            if target_ref.startswith("@") and target_ref.endswith("bot")
+            else "scheduled"
+        )
+        session.add(
+            AllowedTarget(
+                target_type=target_type,
+                target_ref=target_ref,
+                title="定时任务授权",
+                notes="由 Mini App 创建定时任务时明确授权",
+            )
+        )
+        await session.flush()
+    return account, target_ref, message_text, configuration
+
+
+async def api_scheduled_messages(request: web.Request) -> web.Response:
+    await authenticated(request)
+    sessionmaker = request.app["sessionmaker"]
+    scheduler: ScheduledMessageRunner | None = request.app["scheduled_message_runner"]
+    async with sessionmaker() as session:
+        accounts = list((await session.scalars(select(TgAccount).order_by(TgAccount.id))).all())
+        account_map = {row.id: row for row in accounts}
+        schedules = list(
+            (
+                await session.scalars(
+                    select(ScheduledMessage).order_by(
+                        ScheduledMessage.is_enabled.desc(),
+                        ScheduledMessage.next_run_at,
+                        ScheduledMessage.id,
+                    )
+                )
+            ).all()
+        )
+        targets = list(
+            (await session.scalars(select(AllowedTarget).order_by(AllowedTarget.id))).all()
+        )
+    return web.json_response(
+        {
+            "schedules": [
+                scheduled_message_payload(row, account_map.get(row.account_id))
+                for row in schedules
+            ],
+            "accounts": [account_payload(row) for row in accounts],
+            "targets": [
+                {
+                    "target_ref": row.target_ref,
+                    "target_type": row.target_type,
+                    "title": row.title,
+                }
+                for row in targets
+            ],
+            "timezone": DEFAULT_TIMEZONE,
+            "runner_running": bool(scheduler and scheduler.running),
+        }
+    )
+
+
+async def api_scheduled_message_create(request: web.Request) -> web.Response:
+    user = await authenticated(request)
+    sessionmaker = request.app["sessionmaker"]
+    scheduler: ScheduledMessageRunner = request.app["scheduled_message_runner"]
+    data = await request.json()
+    async with sessionmaker() as session:
+        admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == user.id))
+        account, target_ref, message_text, configuration = (
+            await validate_scheduled_message_input(session, data)
+        )
+        row = ScheduledMessage(
+            account_id=account.id,
+            created_by_admin_id=admin.id if admin else None,
+            target_ref=target_ref,
+            message_text=message_text,
+            schedule_type=configuration.schedule_type,
+            timezone=configuration.timezone,
+            interval_minutes=configuration.interval_minutes,
+            daily_time=configuration.daily_time,
+            next_run_at=configuration.next_run_at,
+            is_enabled=True,
+            status="scheduled",
+        )
+        session.add(row)
+        await session.flush()
+        await audit(
+            session,
+            admin,
+            "webapp_schedule_create",
+            "scheduled_message",
+            str(row.id),
+            {"account_id": account.id, "target": target_ref},
+        )
+        await session.commit()
+        payload = scheduled_message_payload(row, account)
+    scheduler.wake()
+    return web.json_response(
+        {"ok": True, "message": f"定时任务 #{row.id} 已创建", "schedule": payload}
+    )
+
+
+async def api_scheduled_message_update(request: web.Request) -> web.Response:
+    user = await authenticated(request)
+    sessionmaker = request.app["sessionmaker"]
+    scheduler: ScheduledMessageRunner = request.app["scheduled_message_runner"]
+    schedule_id = int(request.match_info["schedule_id"])
+    data = await request.json()
+    async with sessionmaker() as session:
+        row = await session.scalar(
+            select(ScheduledMessage)
+            .where(ScheduledMessage.id == schedule_id)
+            .with_for_update()
+        )
+        if row is None:
+            raise web.HTTPNotFound(text="定时任务不存在")
+        if row.status == "running":
+            raise web.HTTPConflict(text="任务正在执行，暂时不能编辑")
+        admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == user.id))
+        account, target_ref, message_text, configuration = (
+            await validate_scheduled_message_input(session, data)
+        )
+        row.account_id = account.id
+        row.target_ref = target_ref
+        row.message_text = message_text
+        row.schedule_type = configuration.schedule_type
+        row.timezone = configuration.timezone
+        row.interval_minutes = configuration.interval_minutes
+        row.daily_time = configuration.daily_time
+        row.next_run_at = configuration.next_run_at
+        row.is_enabled = True
+        row.status = "scheduled"
+        row.failure_count = 0
+        row.last_error = None
+        await audit(
+            session,
+            admin,
+            "webapp_schedule_update",
+            "scheduled_message",
+            str(row.id),
+            {"account_id": account.id, "target": target_ref},
+        )
+        await session.commit()
+        payload = scheduled_message_payload(row, account)
+    scheduler.wake()
+    return web.json_response(
+        {"ok": True, "message": f"定时任务 #{schedule_id} 已更新", "schedule": payload}
+    )
+
+
+async def api_scheduled_message_action(request: web.Request) -> web.Response:
+    user = await authenticated(request)
+    sessionmaker = request.app["sessionmaker"]
+    scheduler: ScheduledMessageRunner = request.app["scheduled_message_runner"]
+    schedule_id = int(request.match_info["schedule_id"])
+    data = await request.json()
+    action = str(data.get("action") or "").strip()
+    if action == "run_now":
+        result = await scheduler.run_now(schedule_id)
+        async with sessionmaker() as session:
+            admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == user.id))
+            await audit(
+                session,
+                admin,
+                "webapp_schedule_run_now",
+                "scheduled_message",
+                str(schedule_id),
+            )
+            await session.commit()
+        return web.json_response(
+            {
+                "ok": True,
+                "message": f"试跑发送成功，消息 ID：{result.get('message_id') or '-'}",
+            }
+        )
+    if action not in {"pause", "resume"}:
+        raise web.HTTPBadRequest(text="unsupported schedule action")
+    async with sessionmaker() as session:
+        row = await session.scalar(
+            select(ScheduledMessage)
+            .where(ScheduledMessage.id == schedule_id)
+            .with_for_update()
+        )
+        if row is None:
+            raise web.HTTPNotFound(text="定时任务不存在")
+        if row.status == "running":
+            raise web.HTTPConflict(text="任务正在执行，请稍后再操作")
+        admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == user.id))
+        if action == "pause":
+            row.is_enabled = False
+            row.status = "paused"
+            message = "定时任务已暂停"
+        else:
+            now = datetime.now(UTC)
+            row.is_enabled = True
+            row.status = "scheduled"
+            row.failure_count = 0
+            row.last_error = None
+            if aware_utc(row.next_run_at) <= now:
+                if row.schedule_type == "once":
+                    raise web.HTTPBadRequest(text="一次性任务时间已过，请编辑新的发送时间")
+                if row.schedule_type == "interval" and row.interval_minutes:
+                    row.next_run_at = now + timedelta(minutes=row.interval_minutes)
+                elif row.schedule_type == "daily" and row.daily_time:
+                    row.next_run_at = next_daily_run(row.daily_time, row.timezone, now=now)
+            message = "定时任务已恢复"
+        await audit(
+            session,
+            admin,
+            f"webapp_schedule_{action}",
+            "scheduled_message",
+            str(schedule_id),
+        )
+        await session.commit()
+    scheduler.wake()
+    return web.json_response({"ok": True, "message": message})
+
+
+async def api_scheduled_message_delete(request: web.Request) -> web.Response:
+    user = await authenticated(request)
+    sessionmaker = request.app["sessionmaker"]
+    schedule_id = int(request.match_info["schedule_id"])
+    async with sessionmaker() as session:
+        row = await session.get(ScheduledMessage, schedule_id)
+        if row is None:
+            raise web.HTTPNotFound(text="定时任务不存在")
+        if row.status == "running":
+            raise web.HTTPConflict(text="任务正在执行，暂时不能删除")
+        admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == user.id))
+        await session.delete(row)
+        await audit(
+            session,
+            admin,
+            "webapp_schedule_delete",
+            "scheduled_message",
+            str(schedule_id),
+        )
+        await session.commit()
+    return web.json_response({"ok": True, "message": f"定时任务 #{schedule_id} 已删除"})
+
+
 async def active_ids_from_range(session: AsyncSession, start_id: int, count: int) -> list[int]:
     if start_id <= 0 or not 1 <= count <= 200:
         raise web.HTTPBadRequest(text="start_id 必须为正整数，count 必须在 1 到 200 之间")
@@ -1758,6 +2079,7 @@ async def run_batch_call(
 async def create_webapp(
     sessionmaker: async_sessionmaker[AsyncSession],
     client_pool: ClientPool,
+    scheduled_message_runner: ScheduledMessageRunner | None = None,
 ) -> web.Application:
     app = web.Application(
         middlewares=[error_middleware, security_headers_middleware],
@@ -1765,6 +2087,7 @@ async def create_webapp(
     )
     app["sessionmaker"] = sessionmaker
     app["client_pool"] = client_pool
+    app["scheduled_message_runner"] = scheduled_message_runner
     app["pending_logins"] = {}
     app["pending_twofa"] = {}
     app["pending_login_email"] = {}
@@ -1813,16 +2136,33 @@ async def create_webapp(
     app.router.add_get("/mini-app/api/rates", api_rates)
     app.router.add_post("/mini-app/api/rates", api_rate_update)
     app.router.add_post("/mini-app/api/batch/run", api_batch_run)
+    app.router.add_get("/mini-app/api/scheduled-messages", api_scheduled_messages)
+    app.router.add_post(
+        "/mini-app/api/scheduled-messages", api_scheduled_message_create
+    )
+    app.router.add_put(
+        "/mini-app/api/scheduled-messages/{schedule_id:\\d+}",
+        api_scheduled_message_update,
+    )
+    app.router.add_post(
+        "/mini-app/api/scheduled-messages/{schedule_id:\\d+}/action",
+        api_scheduled_message_action,
+    )
+    app.router.add_delete(
+        "/mini-app/api/scheduled-messages/{schedule_id:\\d+}",
+        api_scheduled_message_delete,
+    )
     return app
 
 
 async def start_webapp(
     sessionmaker: async_sessionmaker[AsyncSession],
     client_pool: ClientPool,
+    scheduled_message_runner: ScheduledMessageRunner | None = None,
 ) -> web.AppRunner | None:
     if not settings.mini_app_enabled:
         return None
-    app = await create_webapp(sessionmaker, client_pool)
+    app = await create_webapp(sessionmaker, client_pool, scheduled_message_runner)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, settings.mini_app_host, settings.mini_app_port)

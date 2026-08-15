@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -11,7 +12,6 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
-    JSON,
     String,
     Text,
     UniqueConstraint,
@@ -239,6 +239,54 @@ class LoginEmailProtectionEvent(Base):
     detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     email_requested_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class ScheduledMessage(Base):
+    __tablename__ = "scheduled_messages"
+    __table_args__ = (
+        CheckConstraint(
+            "schedule_type IN ('once', 'interval', 'daily')",
+            name="ck_scheduled_messages_type",
+        ),
+        CheckConstraint(
+            "interval_minutes IS NULL OR interval_minutes BETWEEN 1 AND 525600",
+            name="ck_scheduled_messages_interval",
+        ),
+        Index(
+            "ix_scheduled_messages_due",
+            "is_enabled",
+            "status",
+            "next_run_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("tg_accounts.id", ondelete="CASCADE"), index=True
+    )
+    created_by_admin_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("admins.id", ondelete="SET NULL"), index=True
+    )
+    target_ref: Mapped[str] = mapped_column(String(256))
+    message_text: Mapped[str] = mapped_column(Text)
+    schedule_type: Mapped[str] = mapped_column(String(16))
+    timezone: Mapped[str] = mapped_column(String(64), default="Asia/Shanghai")
+    interval_minutes: Mapped[Optional[int]] = mapped_column(Integer)
+    daily_time: Mapped[Optional[str]] = mapped_column(String(5))
+    next_run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    status: Mapped[str] = mapped_column(String(32), default="scheduled", index=True)
+    last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_message_id: Mapped[Optional[int]] = mapped_column(BigInteger)
+    last_error: Mapped[Optional[str]] = mapped_column(Text)
+    run_count: Mapped[int] = mapped_column(Integer, default=0)
+    failure_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class TempMailMessage(Base):

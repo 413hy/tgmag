@@ -78,6 +78,8 @@ def test_target_canonicalization() -> None:
     assert canonicalize_target_ref(" @Example ") == "@example"
     assert canonicalize_target_ref("https://t.me/Example/") == "@example"
     assert canonicalize_target_ref("-1000123") == "-1000123"
+    assert canonicalize_target_ref("id8514691263") == "8514691263"
+    assert canonicalize_target_ref("ID: -1002406607330") == "-1002406607330"
     assert canonicalize_target_ref("https://telegram.me/joinchat/AbCd_12345") == (
         "https://t.me/+AbCd_12345"
     )
@@ -100,6 +102,49 @@ def test_private_invite_subscribe_uses_import_request() -> None:
     }
     request = client.await_args.args[0]
     assert request.hash == "AbCd_12345"
+
+
+def test_send_message_joins_and_resolves_private_invite() -> None:
+    chat = SimpleNamespace(id=2406607330)
+    entity = object()
+    client = AsyncMock(
+        side_effect=[
+            SimpleNamespace(chats=[chat]),
+            SimpleNamespace(chat=chat),
+        ]
+    )
+    client.get_input_entity = AsyncMock(return_value=entity)
+    client.send_message = AsyncMock(return_value=SimpleNamespace(id=888))
+    pool = SimpleNamespace(get_client=AsyncMock(return_value=client))
+
+    result = asyncio.run(
+        batch_ops.send_message(pool, 7, "https://t.me/+cfK5R8euPJA4Yjhl", "定时测试")
+    )
+
+    assert result == {"message_id": 888}
+    assert client.await_count == 2
+    assert client.await_args_list[0].args[0].hash == "cfK5R8euPJA4Yjhl"
+    assert client.await_args_list[1].args[0].hash == "cfK5R8euPJA4Yjhl"
+    client.get_input_entity.assert_awaited_once_with(chat)
+    client.send_message.assert_awaited_once_with(entity, "定时测试")
+
+
+def test_send_message_explains_private_invite_approval() -> None:
+    client = AsyncMock(side_effect=InviteRequestSentError(request=None))
+    client.send_message = AsyncMock()
+    pool = SimpleNamespace(get_client=AsyncMock(return_value=client))
+
+    with pytest.raises(ValueError, match="需要管理员审批"):
+        asyncio.run(
+            batch_ops.send_message(
+                pool,
+                7,
+                "https://t.me/+cfK5R8euPJA4Yjhl",
+                "定时测试",
+            )
+        )
+
+    client.send_message.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

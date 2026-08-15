@@ -12,6 +12,7 @@ from app.config import settings
 from app.db.session import init_db, sessionmaker
 from app.services.bootstrap import bootstrap_defaults
 from app.services.login_email_protection import recover_incomplete_events
+from app.services.scheduled_messages import ScheduledMessageRunner
 from app.tg.client_pool import ClientPool
 from app.webapp.server import start_webapp
 
@@ -56,18 +57,22 @@ async def main() -> None:
     except TelegramAPIError:
         logger.warning("Failed to configure Telegram command menu", exc_info=True)
     pool = ClientPool(sessionmaker=sessionmaker, bot=bot)
+    scheduled_message_runner = ScheduledMessageRunner(sessionmaker, pool)
     dp = Dispatcher(sessionmaker=sessionmaker, client_pool=pool)
     dp.include_router(router)
 
-    web_runner = await start_webapp(sessionmaker, pool)
+    web_runner = await start_webapp(sessionmaker, pool, scheduled_message_runner)
     if web_runner is not None:
         logger.info("Mini App server started on %s:%s", settings.mini_app_host, settings.mini_app_port)
 
     await pool.start_service_monitor()
+    await scheduled_message_runner.start()
+    logger.info("Scheduled message runner started")
     await restore_admin_keyboards(bot)
     try:
         await dp.start_polling(bot)
     finally:
+        await scheduled_message_runner.stop()
         if web_runner is not None:
             await web_runner.cleanup()
         await pool.stop_service_monitor()

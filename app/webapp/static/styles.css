@@ -168,6 +168,9 @@ details.detail-section[open] > summary::after { content: "−"; }
 .form { display: grid; gap: 12px; }
 .form label { display: grid; gap: 7px; min-width: 0; }
 .form label > span { color: var(--muted); font-size: 11px; font-weight: 680; }
+.form .checkbox-label { display: flex; align-items: center; gap: 9px; }
+.form .checkbox-label input { width: 17px; height: 17px; margin: 0; accent-color: var(--accent); }
+.form .checkbox-label span { color: var(--text); }
 input, textarea, select { width: 100%; border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; color: var(--text); background: color-mix(in srgb, var(--bg) 55%, var(--surface)); }
 textarea { resize: vertical; line-height: 1.55; }
 input::placeholder, textarea::placeholder { color: color-mix(in srgb, var(--muted) 72%, transparent); }
@@ -192,6 +195,14 @@ button:disabled { opacity: .55; cursor: wait; }
 .compact-form { grid-template-columns: .7fr 1fr 1fr auto; align-items: end; margin-bottom: 16px; }
 .message-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.55; margin: 10px 0 0; }
 .job-error { color: var(--danger); }
+.schedule-list-panel { max-width: 840px; margin: 18px auto 0; }
+.schedule-list { display: grid; gap: 10px; }
+.schedule-card { padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: color-mix(in srgb, var(--bg) 45%, var(--surface)); }
+.schedule-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.schedule-message { margin: 11px 0 0; padding: 10px 11px; border-radius: 10px; background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.55; }
+.schedule-error { margin: 8px 0 0; color: var(--danger); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.schedule-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+.danger-text { color: var(--danger); }
 .bottom-nav { display: none; }
 
 @media (prefers-color-scheme: dark) {
@@ -287,6 +298,10 @@ button:disabled { opacity: .55; cursor: wait; }
   .segment { min-width: 96px; padding-inline: 10px; }
   .qr-login-box { gap: 9px; padding: 9px; }
   .qr-login-box img { width: min(100%, 218px); }
+  .schedule-list-panel { margin-top: 12px; }
+  .schedule-card { padding: 12px; }
+  .schedule-card-head { display: grid; }
+  .schedule-actions { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
 }
 
 @media (max-width: 350px) {

@@ -148,6 +148,17 @@ LOGIN_EMAIL_PROTECTION_ENABLED=false
 | `MINI_APP_HOST` | 否 | Mini App 监听地址，推荐 `127.0.0.1`。 |
 | `MINI_APP_PORT` | 否 | Mini App 监听端口，默认 `8080`。 |
 
+Mini App 的“操作 → 定时”可以为每个账号单独创建消息任务：
+
+- 目标支持数字 ID、`id8514691263`、`@username`、`https://t.me/name` 和 `https://t.me/+invite_hash`；
+- 计划支持仅发送一次、按分钟间隔重复、每天北京时间固定时刻；
+- 私密群邀请链接会先尝试加入或确认已经入群，再解析群实体并发送；需要管理员审批时不会发送；
+- 任务支持编辑、暂停、恢复、立即试跑和删除，服务重启后会恢复未完成任务；
+- 连续失败 3 次会自动暂停，避免失效目标或异常 Session 无限重试；
+- 创建任务时可以明确勾选“同时授权该目标”，之后每次执行仍会检查授权目标列表。
+
+定时消息只适用于自有账号和已获授权的目标。Telegram 无法仅凭一个从未交互过的用户 ID 获取 access hash 时，请改用用户名，或先让该账号与目标建立会话。
+
 > [!CAUTION]
 > `.env`、Bot Token、API Hash、数据库密码、Fernet 密钥、Telegram Session、Webhook secret 和 Gmail 应用专用密码都属于敏感信息，不要提交到 GitHub。
 

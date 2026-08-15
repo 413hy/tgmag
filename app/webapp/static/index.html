@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <title>TGMAG 控制台</title>
-    <link rel="stylesheet" href="/mini-app/static/styles.css?v=20260813-delete1" />
+    <link rel="stylesheet" href="/mini-app/static/styles.css?v=20260815-schedule1" />
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
   </head>
   <body data-view="dashboard">
@@ -109,6 +109,7 @@
             <button class="segment" type="button" data-action-pane="qr" aria-label="二维码登录">扫码</button>
             <button class="segment" type="button" data-action-pane="session" aria-label="导入 Session">Session</button>
             <button class="segment" type="button" data-action-pane="batch" aria-label="批量任务">批量</button>
+            <button class="segment" type="button" data-action-pane="schedule" aria-label="账号定时任务">定时</button>
             <button class="segment" type="button" data-action-pane="export">导出</button>
           </div>
 
@@ -169,6 +170,29 @@
             </div>
           </section>
 
+          <section class="action-pane" data-pane="schedule">
+            <div class="form-layout">
+              <div class="form-intro"><span class="intro-icon">⏱</span><h2>账号定时任务</h2><p>指定一个账号，定时向群组、Bot 或用户发送消息。支持数字 ID、@用户名、公开链接和 t.me/+ 私密群邀请链接。</p></div>
+              <form id="scheduleForm" class="panel form">
+                <input name="schedule_id" type="hidden" />
+                <div class="split"><label><span>发送账号</span><select name="account_id" required><option value="">请选择账号</option></select></label><label><span>发送目标</span><input name="target_ref" list="scheduleTargetOptions" required placeholder="ID、@用户名、https://t.me/+私邀" /></label></div>
+                <datalist id="scheduleTargetOptions"></datalist>
+                <label><span>消息内容</span><textarea name="message_text" rows="5" maxlength="4096" required placeholder="输入要定时发送的消息"></textarea></label>
+                <label class="checkbox-label"><input name="authorize_target" type="checkbox" checked /><span>目标尚未授权时，同时加入授权目标列表</span></label>
+                <div class="split"><label><span>执行计划</span><select name="schedule_type"><option value="once">仅发送一次</option><option value="interval">按分钟重复</option><option value="daily">每天固定时间</option></select></label><label class="schedule-once"><span>发送时间</span><input name="run_at" type="datetime-local" /></label></div>
+                <div class="split schedule-interval hidden"><label><span>间隔分钟数</span><input name="interval_minutes" type="number" min="1" max="525600" value="60" /></label><label><span>首次发送时间（可留空）</span><input name="start_at" type="datetime-local" /></label></div>
+                <label class="schedule-daily hidden"><span>每天发送时间（北京时间）</span><input name="daily_time" type="time" value="09:00" /></label>
+                <p class="muted schedule-help">私密群链接会先尝试入群；需要管理员审批时，获批后再恢复任务即可。</p>
+                <div class="button-row"><button id="scheduleCancelEditBtn" class="secondary-button hidden" type="button">取消编辑</button><button id="scheduleSubmitBtn" class="primary-button" type="submit">创建定时任务</button></div>
+              </form>
+            </div>
+            <section class="panel schedule-list-panel">
+              <div class="panel-head"><div><p class="section-kicker">SCHEDULES</p><h2>各账号定时任务</h2></div><button id="reloadSchedulesBtn" class="link-button" type="button">刷新</button></div>
+              <p id="scheduleRunnerStatus" class="muted panel-description">正在检查后台调度器…</p>
+              <div id="scheduledMessagesList" class="schedule-list"><div class="empty-state">正在加载定时任务…</div></div>
+            </section>
+          </section>
+
           <section class="action-pane" data-pane="export">
             <div class="form-layout">
               <div class="form-intro"><span class="intro-icon">04</span><h2>导出 Session</h2><p>导出的文件可直接登录账号，请及时转移到安全位置并从下载目录删除。</p></div>
@@ -208,6 +232,6 @@
         <button class="tab" type="button" data-view="settings"><span>⚙</span><small>设置</small></button>
       </nav>
     </div>
-    <script src="/mini-app/static/app.js?v=20260813-delete1"></script>
+    <script src="/mini-app/static/app.js?v=20260815-schedule1"></script>
   </body>
 </html>

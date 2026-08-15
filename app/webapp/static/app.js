@@ -14,6 +14,7 @@ const state = {
   noticeTimer: null,
   qrLoginGeneration: 0,
   qrLoginId: null,
+  schedules: [],
 };
 
 const qs = (selector, root = document) => root.querySelector(selector);
@@ -56,7 +57,7 @@ function escapeHtml(value) {
 }
 
 function statusClass(status) {
-  return ["normal", "limited", "banned", "unknown", "active", "new", "session_invalid", "running", "pending", "completed", "succeeded", "finished", "finished_with_errors", "failed"]
+  return ["normal", "limited", "banned", "unknown", "active", "new", "session_invalid", "running", "pending", "scheduled", "paused", "completed", "succeeded", "finished", "finished_with_errors", "failed"]
     .includes(status) ? status : "unknown";
 }
 
@@ -64,7 +65,7 @@ function statusLabel(status) {
   const labels = {
     normal: "正常", limited: "限制", banned: "封禁", unknown: "未知",
     active: "未检测", new: "未检测", session_invalid: "Session 失效",
-    pending: "等待中", running: "运行中", completed: "已完成", finished: "已完成",
+    pending: "等待中", scheduled: "等待执行", paused: "已暂停", running: "运行中", completed: "已完成", finished: "已完成",
     succeeded: "已成功", failed: "失败", partial: "部分完成", finished_with_errors: "部分失败",
   };
   return labels[status] || status || "未知";
@@ -196,6 +197,9 @@ function switchActionPane(pane) {
   state.activePane = pane;
   qsa(".segment").forEach((button) => button.classList.toggle("active", button.dataset.actionPane === pane));
   qsa(".action-pane").forEach((section) => section.classList.toggle("active", section.dataset.pane === pane));
+  if (pane === "schedule") {
+    loadSchedules().catch((error) => showNotice(`加载定时任务失败：${error.message}`, "error"));
+  }
 }
 
 function updateBackButton() {
@@ -496,6 +500,7 @@ function renderAccountDetail(account) {
       <button class="secondary-button" type="button" data-account-action="spam">检查 SpamBot</button>
       <button class="secondary-button" type="button" data-account-action="service_check">同步服务消息</button>
       <button class="secondary-button" type="button" data-account-action="export_session">导出 Session</button>
+      <button class="secondary-button" id="accountScheduleBtn" type="button">配置定时发送</button>
     </div>
     <div class="detail-sections">
       <details class="detail-section" open><summary>资料与头像</summary><div class="detail-section-body">
@@ -535,6 +540,7 @@ function renderAccountDetail(account) {
   qs("#loginEmailForm", detail).addEventListener("submit", (event) => submitLoginEmail(event, account.id));
   qs("#loadServiceMessagesBtn", detail).addEventListener("click", (event) => loadServiceMessages(account.id, event.currentTarget));
   qs("#deleteAccountBtn", detail).addEventListener("click", (event) => deleteAccount(account, event.currentTarget));
+  qs("#accountScheduleBtn", detail).addEventListener("click", () => openScheduleForAccount(account.id));
 }
 
 async function deleteAccount(account, button) {
@@ -943,6 +949,187 @@ async function submitRate(event) {
   finally { setBusy(button, false); }
 }
 
+function localDateTimeValue(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (number) => String(number).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function localInputToIso(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) throw new Error("发送时间格式无效");
+  return date.toISOString();
+}
+
+function scheduleTypeMode() {
+  const type = qs("#scheduleForm [name=schedule_type]").value;
+  qs(".schedule-once").classList.toggle("hidden", type !== "once");
+  qs(".schedule-interval").classList.toggle("hidden", type !== "interval");
+  qs(".schedule-daily").classList.toggle("hidden", type !== "daily");
+}
+
+function scheduleDescription(schedule) {
+  if (schedule.schedule_type === "interval") return `每 ${Number(schedule.interval_minutes)} 分钟`;
+  if (schedule.schedule_type === "daily") return `每天 ${escapeHtml(schedule.daily_time || "—")}（北京时间）`;
+  return "仅发送一次";
+}
+
+function renderSchedules(data) {
+  state.schedules = data.schedules || [];
+  qs("#scheduleRunnerStatus").textContent = data.runner_running
+    ? `后台调度器运行中 · ${state.schedules.filter((item) => item.is_enabled).length} 个任务已启用`
+    : "后台调度器未运行，请检查服务状态后再依赖定时发送";
+  qs("#scheduleRunnerStatus").classList.toggle("schedule-error", !data.runner_running);
+  const form = qs("#scheduleForm");
+  const selectedAccount = form.elements.account_id.value;
+  form.elements.account_id.innerHTML = '<option value="">请选择账号</option>' + (data.accounts || []).map((account) => {
+    const label = account.name || (account.username ? `@${account.username}` : account.phone_masked) || `账号 #${account.id}`;
+    return `<option value="${Number(account.id)}">#${Number(account.id)} · ${escapeHtml(label)}</option>`;
+  }).join("");
+  if ([...form.elements.account_id.options].some((option) => option.value === selectedAccount)) {
+    form.elements.account_id.value = selectedAccount;
+  }
+  qs("#scheduleTargetOptions").innerHTML = (data.targets || []).map((target) =>
+    `<option value="${escapeHtml(target.target_ref)}">${escapeHtml(target.title || target.target_type || "已授权目标")}</option>`
+  ).join("");
+
+  const list = qs("#scheduledMessagesList");
+  list.replaceChildren(...state.schedules.map((schedule) => {
+    const row = document.createElement("article");
+    row.className = "schedule-card";
+    const preview = schedule.message_text.length > 120 ? `${schedule.message_text.slice(0, 120)}…` : schedule.message_text;
+    const nextLabel = schedule.is_enabled ? `下次 ${formatTime(schedule.next_run_at)}` : "当前不自动执行";
+    row.innerHTML = `
+      <div class="schedule-card-head"><div><div class="row-title">账号 #${Number(schedule.account_id)} → ${escapeHtml(schedule.target_ref)}</div><div class="row-meta">${scheduleDescription(schedule)} · ${escapeHtml(nextLabel)} · 已成功 ${Number(schedule.run_count || 0)} 次</div></div><span class="status ${statusClass(schedule.status)}">${escapeHtml(statusLabel(schedule.status))}</span></div>
+      <p class="schedule-message">${escapeHtml(preview)}</p>
+      ${schedule.last_error ? `<p class="schedule-error">最近错误：${escapeHtml(schedule.last_error)}</p>` : ""}
+      <div class="schedule-actions"><button class="link-button" type="button" data-schedule-action="edit">编辑</button><button class="link-button" type="button" data-schedule-action="run_now">立即试跑</button><button class="link-button" type="button" data-schedule-action="${schedule.is_enabled ? "pause" : "resume"}">${schedule.is_enabled ? "暂停" : "恢复"}</button><button class="link-button danger-text" type="button" data-schedule-action="delete">删除</button></div>`;
+    qsa("[data-schedule-action]", row).forEach((button) => button.addEventListener("click", () => handleScheduleAction(schedule, button.dataset.scheduleAction, button)));
+    return row;
+  }));
+  if (!state.schedules.length) list.innerHTML = '<div class="empty-state">暂无定时任务，可以在上方为任意账号创建。</div>';
+}
+
+async function loadSchedules() {
+  const data = await api("/scheduled-messages");
+  renderSchedules(data);
+  return data;
+}
+
+function resetScheduleForm() {
+  const form = qs("#scheduleForm");
+  form.reset();
+  form.elements.schedule_id.value = "";
+  form.elements.authorize_target.checked = true;
+  const submit = qs("#scheduleSubmitBtn");
+  submit.textContent = "创建定时任务";
+  delete submit.dataset.originalText;
+  qs("#scheduleCancelEditBtn").classList.add("hidden");
+  scheduleTypeMode();
+}
+
+async function openScheduleForAccount(accountId) {
+  closeAccountDetail(false);
+  switchView("actions");
+  switchActionPane("schedule");
+  try {
+    await loadSchedules();
+    qs("#scheduleForm [name=account_id]").value = String(accountId);
+    qs("#scheduleForm [name=target_ref]").focus();
+  } catch (error) {
+    showNotice(`加载定时任务失败：${error.message}`, "error");
+  }
+}
+
+function editSchedule(schedule) {
+  const form = qs("#scheduleForm");
+  form.elements.schedule_id.value = schedule.id;
+  form.elements.account_id.value = schedule.account_id;
+  form.elements.target_ref.value = schedule.target_ref;
+  form.elements.message_text.value = schedule.message_text;
+  form.elements.authorize_target.checked = false;
+  form.elements.schedule_type.value = schedule.schedule_type;
+  form.elements.run_at.value = schedule.schedule_type === "once" ? localDateTimeValue(schedule.next_run_at) : "";
+  form.elements.interval_minutes.value = schedule.interval_minutes || 60;
+  form.elements.start_at.value = schedule.schedule_type === "interval" ? localDateTimeValue(schedule.next_run_at) : "";
+  form.elements.daily_time.value = schedule.daily_time || "09:00";
+  qs("#scheduleSubmitBtn").textContent = `保存任务 #${Number(schedule.id)}`;
+  qs("#scheduleCancelEditBtn").classList.remove("hidden");
+  scheduleTypeMode();
+  form.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function submitSchedule(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = event.submitter;
+  const values = Object.fromEntries(new FormData(form).entries());
+  const scheduleId = values.schedule_id;
+  const payload = {
+    account_id: Number(values.account_id),
+    target_ref: values.target_ref,
+    message_text: values.message_text,
+    authorize_target: form.elements.authorize_target.checked,
+    schedule_type: values.schedule_type,
+    timezone: "Asia/Shanghai",
+  };
+  try {
+    if (values.schedule_type === "once") payload.run_at = localInputToIso(values.run_at);
+    if (values.schedule_type === "interval") {
+      payload.interval_minutes = Number(values.interval_minutes);
+      if (values.start_at) payload.start_at = localInputToIso(values.start_at);
+    }
+    if (values.schedule_type === "daily") payload.daily_time = values.daily_time;
+  } catch (error) {
+    showNotice(error.message, "error");
+    return;
+  }
+  setBusy(button, true, scheduleId ? "保存中…" : "创建中…");
+  try {
+    const result = await api(scheduleId ? `/scheduled-messages/${scheduleId}` : "/scheduled-messages", {
+      method: scheduleId ? "PUT" : "POST",
+      body: JSON.stringify(payload),
+    });
+    showNotice(result.message, "ok");
+    resetScheduleForm();
+    await loadSchedules();
+    if (payload.authorize_target) await loadBootstrap({ quiet: true });
+  } catch (error) {
+    showNotice(`保存定时任务失败：${error.message}`, "error");
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+async function handleScheduleAction(schedule, action, button) {
+  if (action === "edit") {
+    editSchedule(schedule);
+    return;
+  }
+  if (action === "delete") {
+    if (!(await confirmAction(`确认删除定时任务 #${schedule.id}？不会发送任何消息。`))) return;
+  }
+  if (action === "run_now") {
+    if (!(await confirmAction(`确认立即使用账号 #${schedule.account_id} 向 ${schedule.target_ref} 发送一次这条消息？`))) return;
+  }
+  setBusy(button, true, action === "run_now" ? "发送中…" : "处理中…");
+  try {
+    const result = await api(`/scheduled-messages/${schedule.id}${action === "delete" ? "" : "/action"}`, {
+      method: action === "delete" ? "DELETE" : "POST",
+      ...(action === "delete" ? {} : { body: JSON.stringify({ action }) }),
+    });
+    showNotice(result.message, "ok");
+    await loadSchedules();
+  } catch (error) {
+    showNotice(`定时任务操作失败：${error.message}`, "error");
+  } finally {
+    setBusy(button, false);
+  }
+}
+
 qsa(".tab").forEach((button) => button.addEventListener("click", () => switchView(button.dataset.view)));
 qsa(".segment").forEach((button) => button.addEventListener("click", () => switchActionPane(button.dataset.actionPane)));
 qsa("[data-view-jump]").forEach((button) => button.addEventListener("click", () => {
@@ -968,6 +1155,10 @@ qs("#accountNextPage").addEventListener("click", () => {
 });
 qs("#batchForm").addEventListener("submit", submitBatch);
 qs("#batchForm [name=type]").addEventListener("change", batchFieldMode);
+qs("#scheduleForm").addEventListener("submit", submitSchedule);
+qs("#scheduleForm [name=schedule_type]").addEventListener("change", scheduleTypeMode);
+qs("#scheduleCancelEditBtn").addEventListener("click", resetScheduleForm);
+qs("#reloadSchedulesBtn").addEventListener("click", () => loadSchedules().catch((error) => showNotice(`刷新失败：${error.message}`, "error")));
 qs("#phoneLoginForm").addEventListener("submit", submitPhoneLogin);
 qs("#qrLoginStartBtn").addEventListener("click", startQrLogin);
 qs("#qrLoginCancelBtn").addEventListener("click", () => cancelQrLogin());
@@ -989,4 +1180,5 @@ if (tg) {
 }
 
 batchFieldMode();
+scheduleTypeMode();
 loadBootstrap();

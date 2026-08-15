@@ -18,6 +18,7 @@ from app.db.models import (
     LoginEmailProtectionEvent,
     LoginEmailWhitelist,
     PrivacySettings,
+    ScheduledMessage,
     ServiceMessage,
     SpamCheck,
     TempMailMessage,
@@ -50,6 +51,7 @@ def account_owned_delete_statements(account_id: int) -> tuple[Any, ...]:
         delete(PrivacySettings).where(PrivacySettings.account_id == account_id),
         delete(AccountSecurity).where(AccountSecurity.account_id == account_id),
         delete(TgSession).where(TgSession.account_id == account_id),
+        delete(ScheduledMessage).where(ScheduledMessage.account_id == account_id),
         delete(JobItem).where(JobItem.account_id == account_id),
         delete(AuditLog).where(
             AuditLog.entity_type == "account",

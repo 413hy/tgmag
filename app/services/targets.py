@@ -10,6 +10,7 @@ from app.db.models import AllowedTarget
 
 TELEGRAM_LINK_HOSTS = {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
 INVITE_HASH_PATTERN = re.compile(r"[A-Za-z0-9_-]{5,128}")
+ID_PREFIX_PATTERN = re.compile(r"id\s*:?\s*(-?\d+)$", re.IGNORECASE)
 
 
 def telegram_invite_hash(target_ref: str) -> str | None:
@@ -36,6 +37,9 @@ def canonicalize_target_ref(target_ref: str) -> str:
     value = target_ref.strip()
     if not value:
         raise ValueError("目标不能为空")
+    id_match = ID_PREFIX_PATTERN.fullmatch(value)
+    if id_match:
+        return str(int(id_match.group(1)))
     if value.lstrip("-").isdigit():
         return str(int(value))
     if value.startswith("@"):
