@@ -211,8 +211,11 @@ function updateBackButton() {
 function accountRow(account, compact = false) {
   const row = document.createElement("article");
   row.className = `account-row${compact ? " compact-row" : ""}`;
-  const displayName = account.name || account.username || account.phone_masked || `账号 ${account.id}`;
-  const secondary = account.username ? `@${account.username}` : account.phone_masked;
+  const phone = account.phone || "完整号码不可用";
+  const displayName = account.name || account.username || account.phone || `账号 ${account.id}`;
+  const secondary = [phone, account.username ? `@${account.username}` : null]
+    .filter(Boolean)
+    .join(" · ");
   const initial = String(displayName).trim().slice(0, 1).toUpperCase() || "T";
   row.innerHTML = `
     <div class="row-main">
@@ -482,13 +485,18 @@ async function openAccountDetail(accountId) {
 function renderAccountDetail(account) {
   const detail = qs("#accountDetail");
   const privacyCount = Object.keys(account.privacy || {}).length;
-  const displayName = account.name || account.username || account.phone_masked;
+  const phone = account.phone || "完整号码不可用";
+  const displayName = account.name || account.username || account.phone || `账号 ${account.id}`;
+  const subtitle = [phone, account.username ? `@${account.username}` : null]
+    .filter(Boolean)
+    .join(" · ");
   detail.innerHTML = `
     <div class="detail-header">
-      <div class="detail-title"><button class="back-button" type="button" aria-label="返回账号列表">‹</button><div><h2>${escapeHtml(displayName)} <span class="muted">#${Number(account.id)}</span></h2><p>${escapeHtml(account.username ? `@${account.username}` : account.phone_masked)}</p></div></div>
+      <div class="detail-title"><button class="back-button" type="button" aria-label="返回账号列表">‹</button><div><h2>${escapeHtml(displayName)} <span class="muted">#${Number(account.id)}</span></h2><p>${escapeHtml(subtitle)}</p></div></div>
       <span class="status ${statusClass(account.status)}">${escapeHtml(statusLabel(account.status))}</span>
     </div>
     <div class="detail-summary">
+      <div class="detail-stat"><span>完整手机号</span><strong>${escapeHtml(phone)}</strong></div>
       <div class="detail-stat"><span>TELEGRAM ID</span><strong>${escapeHtml(account.user_id || "—")}</strong></div>
       <div class="detail-stat"><span>ACTIVE SESSION</span><strong>${account.has_active_session ? "可用" : "不可用"}</strong></div>
       <div class="detail-stat"><span>2FA</span><strong>${account.has_2fa ? "已启用" : "未启用 / 未知"}</strong></div>
@@ -544,7 +552,7 @@ function renderAccountDetail(account) {
 }
 
 async function deleteAccount(account, button) {
-  const label = account.username ? `@${account.username}` : account.phone_masked;
+  const label = account.username ? `@${account.username}` : (account.phone || `账号 #${account.id}`);
   const firstConfirmed = await confirmAction(`确认要删除账号 #${account.id}（${label}）吗？\n\n系统将删除该账号的全部关联数据。`);
   if (!firstConfirmed) return;
   const finalConfirmed = await confirmAction(`最后确认：永久删除账号 #${account.id}，操作无法撤销。是否继续？`);
@@ -986,7 +994,7 @@ function renderSchedules(data) {
   const form = qs("#scheduleForm");
   const selectedAccount = form.elements.account_id.value;
   form.elements.account_id.innerHTML = '<option value="">请选择账号</option>' + (data.accounts || []).map((account) => {
-    const label = account.name || (account.username ? `@${account.username}` : account.phone_masked) || `账号 #${account.id}`;
+    const label = account.name || (account.username ? `@${account.username}` : account.phone) || `账号 #${account.id}`;
     return `<option value="${Number(account.id)}">#${Number(account.id)} · ${escapeHtml(label)}</option>`;
   }).join("");
   if ([...form.elements.account_id.options].some((option) => option.value === selectedAccount)) {

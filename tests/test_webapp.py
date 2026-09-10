@@ -14,11 +14,14 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.db.models import Admin, Base, ScheduledMessage, TgAccount, TgSession
+from app.services.crypto import encrypt_text
 from app.services.login_email_protection import parse_login_email_window_hours
 from app.services.pagination import require_account_capacity
 from app.webapp import server
 from app.webapp.server import (
+    account_matches_query,
     account_pagination,
+    account_payload,
     create_webapp,
     qr_login_payload,
     reusable_phone_login,
@@ -98,6 +101,22 @@ def test_system_account_limit_is_fifty() -> None:
     require_account_capacity(49)
     with pytest.raises(ValueError, match="50 个"):
         require_account_capacity(50)
+
+
+def test_account_payload_returns_decrypted_complete_phone() -> None:
+    account = TgAccount(
+        id=7,
+        phone_encrypted=encrypt_text("+447700900123"),
+        phone_masked="+447****123",
+        status="normal",
+        login_email_window_hours=0,
+    )
+
+    payload = account_payload(account)
+
+    assert payload["phone"] == "+447700900123"
+    assert "*" not in payload["phone"]
+    assert account_matches_query(account, "+44 7700 900123")
 
 
 def test_mini_app_registers_account_delete_route() -> None:
@@ -281,7 +300,9 @@ def test_mini_app_actions_enable_compact_view_specific_layout() -> None:
     styles = Path("app/webapp/static/styles.css").read_text(encoding="utf-8")
 
     assert '<body data-view="dashboard">' in index
-    assert "20260815-schedule1" in index
+    assert "20260831-full-phone1" in index
+    assert 'account.phone || "完整号码不可用"' in script
+    assert "完整手机号" in script
     assert "document.body.dataset.view = view" in script
     assert "tg.disableVerticalSwipes?.()" in script
     assert 'height: var(--tg-viewport-stable-height, 100dvh)' in styles

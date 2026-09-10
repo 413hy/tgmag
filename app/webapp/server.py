@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from aiohttp import web
-from sqlalchemy import String, cast, delete, desc, func, or_, select
+from sqlalchemy import delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from telethon import functions
 from telethon.errors import (
@@ -176,9 +176,18 @@ async def temp_mail_webhook(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "stored": stored})
 
 
+def account_phone(account: TgAccount) -> str | None:
+    try:
+        return decrypt_text(account.phone_encrypted) or None
+    except Exception:  # noqa: BLE001 - one damaged record must not break the account list
+        logger.warning("Could not decrypt phone for account #%s", account.id)
+        return None
+
+
 def account_payload(account: TgAccount) -> dict[str, Any]:
     return {
         "id": account.id,
+        "phone": account_phone(account),
         "phone_masked": account.phone_masked,
         "user_id": account.user_id,
         "username": account.username,
@@ -534,6 +543,23 @@ def account_pagination(total: int, requested_page: int) -> tuple[int, int, int]:
     return account_page_window(total, requested_page)
 
 
+def account_matches_query(account: TgAccount, query: str) -> bool:
+    normalized = query.casefold()
+    phone = account_phone(account) or ""
+    values = (
+        str(account.id),
+        phone,
+        account.phone_masked,
+        str(account.user_id or ""),
+        account.username or "",
+    )
+    if any(normalized in value.casefold() for value in values):
+        return True
+    query_digits = "".join(character for character in query if character.isdigit())
+    phone_digits = "".join(character for character in phone if character.isdigit())
+    return bool(query_digits and query_digits in phone_digits)
+
+
 async def api_accounts(request: web.Request) -> web.Response:
     await authenticated(request)
     sessionmaker = request.app["sessionmaker"]
@@ -544,31 +570,31 @@ async def api_accounts(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="page must be an integer") from exc
     if requested_page < 1:
         raise web.HTTPBadRequest(text="page must be at least 1")
-    conditions = []
-    if query:
-        pattern = f"%{query}%"
-        conditions.append(
-            or_(
-                cast(TgAccount.id, String).ilike(pattern),
-                TgAccount.phone_masked.ilike(pattern),
-                cast(TgAccount.user_id, String).ilike(pattern),
-                TgAccount.username.ilike(pattern),
-            )
-        )
     async with sessionmaker() as session:
-        total_statement = select(func.count()).select_from(TgAccount)
-        statement = select(TgAccount)
-        if conditions:
-            total_statement = total_statement.where(*conditions)
-            statement = statement.where(*conditions)
-        total = int(await session.scalar(total_statement) or 0)
-        page, pages, offset = account_pagination(total, requested_page)
-        statement = (
-            statement.order_by(TgAccount.id)
-            .offset(offset)
-            .limit(ACCOUNT_PAGE_SIZE)
-        )
-        rows = list((await session.scalars(statement)).all())
+        if query:
+            # The complete phone is encrypted at rest, so this bounded
+            # collection (the system limit is 50 accounts) is filtered after
+            # decryption instead of attempting an impossible SQL LIKE query.
+            all_rows = list(
+                (await session.scalars(select(TgAccount).order_by(TgAccount.id))).all()
+            )
+            matching_rows = [row for row in all_rows if account_matches_query(row, query)]
+            total = len(matching_rows)
+            page, pages, offset = account_pagination(total, requested_page)
+            rows = matching_rows[offset : offset + ACCOUNT_PAGE_SIZE]
+        else:
+            total = int(await session.scalar(select(func.count()).select_from(TgAccount)) or 0)
+            page, pages, offset = account_pagination(total, requested_page)
+            rows = list(
+                (
+                    await session.scalars(
+                        select(TgAccount)
+                        .order_by(TgAccount.id)
+                        .offset(offset)
+                        .limit(ACCOUNT_PAGE_SIZE)
+                    )
+                ).all()
+            )
     return web.json_response(
         {
             "accounts": [account_payload(row) for row in rows],
