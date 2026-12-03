@@ -36,7 +36,6 @@ from app.db.models import (
     AllowedTarget,
     Job,
     JobItem,
-    LoginEmailProtectionEvent,
     PrivacySettings,
     RateLimit,
     ScheduledMessage,
@@ -47,14 +46,15 @@ from app.db.models import (
 )
 from app.services.account_deletion import delete_account_records
 from app.services.audit import audit
-from app.services.crypto import decrypt_text, encrypt_text
+from app.services.crypto import decrypt_text
 from app.services.jobs import add_job_item, create_job, finish_job
 from app.services.login_email_protection import (
     EMAIL_BACKEND_CLOUDFLARE,
+    LoginEmailChangeInProgress,
     format_wait_deadline,
     get_domain_backends,
-    login_email_wait_remaining,
     parse_login_email_window_hours,
+    validate_login_email_address,
 )
 from app.services.pagination import ACCOUNT_PAGE_SIZE, account_page_window
 from app.services.qr_code import login_qr_png
@@ -1360,52 +1360,20 @@ async def api_account_twofa(request: web.Request) -> web.Response:
 
 async def api_account_login_email(request: web.Request) -> web.Response:
     user = await authenticated(request)
-    sessionmaker = request.app["sessionmaker"]
     client_pool: ClientPool = request.app["client_pool"]
+    protector = client_pool.login_email_protector
     account_id = int(request.match_info["account_id"])
     data = await request.json()
     action = str(data.get("action") or "").strip()
-    client = await client_pool.get_client(account_id)
+    pending = request.app["pending_login_email"]
+    pending_key = account_flow_key(user.id, account_id)
     if action == "send":
-        email = str(data.get("email") or "").strip()
-        if "@" not in email:
-            raise web.HTTPBadRequest(text="valid email required")
-        pending_key = account_flow_key(user.id, account_id)
-        pending = request.app["pending_login_email"].get(pending_key)
-        if isinstance(pending, dict):
-            elapsed = time.time() - float(pending.get("requested_at") or 0)
-            remaining = settings.login_email_poll_timeout_seconds - elapsed
-            if remaining > 0:
-                raise web.HTTPConflict(
-                    text=(
-                        "该账号已发送换绑验证码，"
-                        f"请等待至 {format_wait_deadline(remaining)}；本次未重复发码"
-                    )
-                )
-            request.app["pending_login_email"].pop(pending_key, None)
-        async with sessionmaker() as session:
-            automatic_flow = await session.scalar(
-                select(LoginEmailProtectionEvent)
-                .where(
-                    LoginEmailProtectionEvent.account_id == account_id,
-                    LoginEmailProtectionEvent.status.in_({"requesting", "waiting_email"}),
-                )
-                .limit(1)
-            )
-        if automatic_flow is not None or client_pool.login_email_protector.has_change_in_progress(
-            account_id
-        ):
-            remaining = login_email_wait_remaining(
-                automatic_flow.email_requested_at if automatic_flow is not None else None
-            )
-            raise web.HTTPConflict(
-                text=(
-                    "该账号的换绑验证码正在等待邮件，"
-                    f"请等待至 {format_wait_deadline(remaining)}；本次未重复发码"
-                )
-            )
+        email = validate_login_email_address(str(data.get("email") or ""))
         try:
-            sent = await account_ops.send_login_email_code(client, email)
+            client = await client_pool.get_client(account_id)
+            sent, deadline = await protector.request_manual_change(account_id, email, client)
+        except LoginEmailChangeInProgress as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
         except FloodWaitError as exc:
             raise web.HTTPTooManyRequests(
                 text=(
@@ -1419,9 +1387,10 @@ async def api_account_login_email(request: web.Request) -> web.Response:
             ) from exc
         except Exception as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
-        request.app["pending_login_email"][pending_key] = {
+        pending[pending_key] = {
             "email": email,
-            "requested_at": time.time(),
+            "deadline": deadline,
+            "code_length": int(sent["length"]),
         }
         wait_minutes = max(1, settings.login_email_poll_timeout_seconds // 60)
         return web.json_response(
@@ -1433,42 +1402,28 @@ async def api_account_login_email(request: web.Request) -> web.Response:
             }
         )
     if action == "confirm":
+        change = pending.get(pending_key)
+        if change is None or change["deadline"] <= datetime.now(UTC):
+            pending.pop(pending_key, None)
+            raise web.HTTPConflict(text="本次换绑流程已失效，请重新发送验证码。")
         code = str(data.get("code") or "").strip()
-        pending_key = account_flow_key(user.id, account_id)
-        pending = request.app["pending_login_email"].pop(pending_key, None)
-        email = pending.get("email") if isinstance(pending, dict) else pending
         try:
-            await account_ops.confirm_login_email(client, code)
-        except Exception as exc:
-            if email:
-                request.app["pending_login_email"][pending_key] = pending
-            if isinstance(exc, FloodWaitError):
-                raise web.HTTPTooManyRequests(
-                    text=(
-                        "Telegram 限制尝试次数，"
-                        f"请在 {format_wait_deadline(exc.seconds)} 后再试"
-                    )
-                ) from exc
-            if isinstance(exc, FloodError):
-                raise web.HTTPTooManyRequests(text="Telegram 限制尝试次数，请稍后再试") from exc
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-        async with sessionmaker() as session:
-            admin = await session.scalar(select(Admin).where(Admin.telegram_user_id == user.id))
-            security = await session.get(AccountSecurity, account_id)
-            if security is None:
-                security = AccountSecurity(account_id=account_id, has_2fa=False)
-                session.add(security)
-            if email:
-                security.login_email_encrypted = encrypt_text(email)
-            await audit(
-                session,
-                admin,
-                "webapp_login_email_confirm",
-                "account",
-                str(account_id),
-                {"email": email},
+            client = await client_pool.get_client(account_id)
+            await protector.confirm_manual_change(
+                account_id, change["email"], code, change["code_length"], change["deadline"], client,
+                admin_user_id=user.id,
+                audit_action="webapp_login_email_confirm",
             )
-            await session.commit()
+        except FloodWaitError as exc:
+            raise web.HTTPTooManyRequests(
+                text=f"Telegram 限制尝试次数，请在 {format_wait_deadline(exc.seconds)} 后再试"
+            ) from exc
+        except FloodError as exc:
+            raise web.HTTPTooManyRequests(text="Telegram 限制尝试次数，请稍后再试") from exc
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        if pending.get(pending_key) is change:
+            pending.pop(pending_key, None)
         return web.json_response({"ok": True, "message": "登录邮箱已确认"})
     raise web.HTTPBadRequest(text="unsupported login email action")
 
@@ -1948,7 +1903,7 @@ async def api_scheduled_message_delete(request: web.Request) -> web.Response:
     sessionmaker = request.app["sessionmaker"]
     schedule_id = int(request.match_info["schedule_id"])
     async with sessionmaker() as session:
-        row = await session.get(ScheduledMessage, schedule_id)
+        row = await session.get(ScheduledMessage, schedule_id, with_for_update=True)
         if row is None:
             raise web.HTTPNotFound(text="定时任务不存在")
         if row.status == "running":
@@ -1994,14 +1949,22 @@ async def batch_accounts(session: AsyncSession, data: dict[str, Any]) -> list[in
 async def api_batch_run(request: web.Request) -> web.Response:
     user = await authenticated(request)
     sessionmaker = request.app["sessionmaker"]
-    client_pool: ClientPool = request.app["client_pool"]
     data = await request.json()
     job_type = str(data.get("type") or "").strip()
     target_ref = str(data.get("target") or "").strip()
     if job_type not in {"send", "subscribe", "react", "unreact", "view_post", "forward"}:
         raise web.HTTPBadRequest(text="unsupported batch type")
+    if job_type == "send":
+        validate_message_text(str(data.get("text") or ""))
+    if (job_type in {"react", "unreact", "view_post", "forward"}
+            and int(data.get("message_id") or 0) <= 0):
+        raise web.HTTPBadRequest(text="消息 ID 必须为正整数")
+    if job_type == "react" and not str(data.get("emoji") or "").strip():
+        raise web.HTTPBadRequest(text="请填写 Emoji")
     async with sessionmaker() as session:
-        account_ids = await batch_accounts(session, data)
+        account_ids = list(dict.fromkeys(await batch_accounts(session, data)))
+        if not account_ids:
+            raise web.HTTPBadRequest(text="所选范围内没有可用账号")
         if job_type == "forward":
             source = str(data.get("source") or "").strip()
             if not source:
@@ -2029,39 +1992,110 @@ async def api_batch_run(request: web.Request) -> web.Response:
         await session.commit()
         job_id = job.id
 
+    task = asyncio.create_task(
+        execute_batch(request.app, job_id, job_type, account_ids, target_ref, data, rate),
+        name=f"mini-app-batch-{job_id}",
+    )
+    request.app["batch_tasks"].add(task)
+    task.add_done_callback(request.app["batch_tasks"].discard)
+    return web.json_response(
+        {"ok": True, "job_id": job_id, "message": "任务已提交，执行结果将在下方日志更新"},
+        status=202,
+    )
+
+
+async def execute_batch(app, job_id, job_type, account_ids, target_ref, data, rate) -> None:
+    sessionmaker = app["sessionmaker"]
     gate = RateGate(rate)
     ok = failed = 0
-    async with sessionmaker() as session:
-        job = await session.get(Job, job_id)
-        if job is None:
-            raise web.HTTPInternalServerError(text="job not found")
-        try:
+    logger.info("Batch #%s started: type=%s accounts=%s", job_id, job_type, len(account_ids))
+    try:
+        async with sessionmaker() as session:
+            job = await session.get(Job, job_id)
+            if job is None:
+                return
             for account_id in account_ids:
                 await gate.wait()
                 try:
                     result = await run_batch_call(
-                        client_pool, job_type, account_id, target_ref, data
+                        app["client_pool"], job_type, account_id, target_ref, data
                     )
+                except Exception as exc:  # noqa: BLE001 - continue with the remaining accounts
+                    error = str(exc) or type(exc).__name__
+                    await add_job_item(session, job, account_id, target_ref, "failed", error=error)
+                    failed += 1
+                    logger.warning("Batch #%s account #%s failed: %s", job_id, account_id, error)
+                else:
                     await add_job_item(session, job, account_id, target_ref, "ok", result=result)
                     ok += 1
-                except Exception as exc:  # noqa: BLE001 - one account must not abort a batch
-                    await add_job_item(
-                        session, job, account_id, target_ref, "failed", error=str(exc)
-                    )
-                    failed += 1
+                    logger.info("Batch #%s account #%s succeeded", job_id, account_id)
                 await session.commit()
             await finish_job(session, job, "finished_with_errors" if failed else "finished")
             await session.commit()
-        except Exception as exc:
-            await session.rollback()
+        logger.info("Batch #%s finished: ok=%s failed=%s", job_id, ok, failed)
+    except (Exception, asyncio.CancelledError) as exc:
+        error = (
+            "服务停止，任务中断；已记录的结果保留，未记录的执行结果请核对后再操作"
+            if isinstance(exc, asyncio.CancelledError) else str(exc) or type(exc).__name__
+        )
+        logger.warning("Batch #%s interrupted: %s", job_id, error, exc_info=True)
+        async with sessionmaker() as session:
             job = await session.get(Job, job_id)
             if job is not None:
-                await finish_job(session, job, "failed", str(exc))
+                await finish_job(session, job, "failed", error)
                 await session.commit()
+        if isinstance(exc, asyncio.CancelledError):
             raise
-    return web.json_response(
-        {"ok": True, "job_id": job_id, "message": f"任务完成：成功 {ok}，失败 {failed}"}
-    )
+
+
+async def batch_lifecycle(app: web.Application):
+    # Never replay sends after a restart: Telegram may already have accepted them.
+    async with app["sessionmaker"]() as session:
+        jobs = (await session.scalars(
+            select(Job).where(Job.type.like("webapp_%"), Job.status == "running")
+        )).all()
+        for job in jobs:
+            await finish_job(session, job, "failed", "服务重启，任务中断；未记录的结果请核对，勿直接重复提交")
+        if jobs:
+            await session.commit()
+    yield
+    tasks = list(app["batch_tasks"])
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def api_batch_jobs(request: web.Request) -> web.Response:
+    await authenticated(request)
+    async with request.app["sessionmaker"]() as session:
+        jobs = (await session.scalars(
+            select(Job).where(Job.type.like("webapp_%")).order_by(Job.id.desc()).limit(8)
+        )).all()
+        items = (await session.scalars(
+            select(JobItem).where(JobItem.job_id.in_([job.id for job in jobs]))
+            .order_by(JobItem.id)
+        )).all() if jobs else []
+        grouped = {job.id: [] for job in jobs}
+        for item in items:
+            grouped[item.job_id].append({
+                "account_id": item.account_id, "target": item.target_ref,
+                "status": item.status, "result": item.result_json, "error": item.error,
+            })
+        payload = []
+        for job in jobs:
+            rows = grouped[job.id]
+            done = {row["account_id"] for row in rows}
+            remaining = [account_id for account_id in job.params_json.get("accounts", [])
+                         if account_id not in done]
+            payload.append({
+                "id": job.id, "type": job.type, "status": job.status,
+                "target": job.params_json.get("target"),
+                "started_at": job.started_at.isoformat() if job.started_at else None,
+                "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+                "error": job.error, "items": rows, "remaining_accounts": remaining,
+                "total": len(job.params_json.get("accounts", [])),
+            })
+    return web.json_response({"jobs": payload})
 
 
 async def run_batch_call(
@@ -2114,6 +2148,8 @@ async def create_webapp(
     app["sessionmaker"] = sessionmaker
     app["client_pool"] = client_pool
     app["scheduled_message_runner"] = scheduled_message_runner
+    app["batch_tasks"] = set()
+    app.cleanup_ctx.append(batch_lifecycle)
     app["pending_logins"] = {}
     app["pending_twofa"] = {}
     app["pending_login_email"] = {}
@@ -2126,6 +2162,7 @@ async def create_webapp(
     app.router.add_get("/mini-app/api/security-health", api_security_health)
     app.router.add_post("/mini-app/api/monitor", api_monitor_update)
     app.router.add_get("/mini-app/api/jobs", api_jobs)
+    app.router.add_get("/mini-app/api/batch/jobs", api_batch_jobs)
     app.router.add_get("/mini-app/api/accounts", api_accounts)
     app.router.add_post("/mini-app/api/accounts/login/start", api_login_start)
     app.router.add_post("/mini-app/api/accounts/login/verify", api_login_verify)

@@ -156,7 +156,14 @@ async def save_logged_in_account(
     if account is None:
         phone_masked = mask_phone(phone)
         candidates = list(
-            (await session.scalars(select(TgAccount).where(TgAccount.phone_masked == phone_masked))).all()
+            (
+                await session.scalars(
+                    select(TgAccount).where(
+                        TgAccount.phone_masked == phone_masked,
+                        TgAccount.user_id.is_(None),
+                    )
+                )
+            ).all()
         )
         account = next(
             (row for row in candidates if decrypt_text(row.phone_encrypted) == phone),

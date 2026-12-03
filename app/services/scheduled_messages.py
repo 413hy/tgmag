@@ -8,7 +8,7 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import case, select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import ScheduledMessage
@@ -117,8 +117,11 @@ def parse_schedule_configuration(
         return ScheduleConfiguration("once", timezone_name, next_run_at)
 
     if schedule_type == "interval":
+        raw_interval = payload.get("interval_minutes")
+        if isinstance(raw_interval, bool) or not isinstance(raw_interval, (int, str)):
+            raise ValueError("间隔分钟数必须是整数")
         try:
-            interval_minutes = int(payload.get("interval_minutes"))
+            interval_minutes = int(raw_interval)
         except (TypeError, ValueError) as exc:
             raise ValueError("间隔分钟数必须是整数") from exc
         if not 1 <= interval_minutes <= 525600:
@@ -202,20 +205,32 @@ class ScheduledMessageRunner:
         self._task = asyncio.create_task(self._run_loop(), name="scheduled-message-runner")
 
     async def recover_interrupted(self) -> int:
+        now = datetime.now(UTC)
         async with self.sessionmaker() as session:
-            result = await session.execute(
-                update(ScheduledMessage)
+            rows = (await session.scalars(
+                select(ScheduledMessage)
                 .where(ScheduledMessage.status == "running")
-                .values(
-                    status=case(
-                        (ScheduledMessage.is_enabled.is_(True), "scheduled"),
-                        else_="paused",
-                    ),
-                    last_error="服务重启，任务已自动恢复",
-                )
-            )
+                .with_for_update()
+            )).all()
+            for row in rows:
+                claimed_at = aware_utc(row.last_run_at) if row.last_run_at else now
+                if not row.is_enabled:
+                    row.status = "paused"
+                    row.last_error = "服务重启时试跑结果未知，请核对发送记录"
+                elif aware_utc(row.next_run_at) > claimed_at:
+                    row.status = "scheduled"
+                    row.last_error = "服务重启时试跑结果未知，后续计划已自动恢复"
+                elif row.schedule_type == "once":
+                    row.status = "failed"
+                    row.is_enabled = False
+                    row.last_error = "服务重启时发送结果未知，请核对发送记录后手动处理"
+                else:
+                    claim = self._claim_from_row(row, claimed_at, consume_scheduled_run=True)
+                    row.next_run_at = next_recurring_run(claim, now=now)
+                    row.status = "scheduled"
+                    row.last_error = "服务重启时上次发送结果未知，已恢复后续计划"
             await session.commit()
-        return int(result.rowcount or 0)
+        return len(rows)
 
     async def stop(self) -> None:
         task, self._task = self._task, None

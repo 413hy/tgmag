@@ -15,6 +15,10 @@ const state = {
   qrLoginGeneration: 0,
   qrLoginId: null,
   schedules: [],
+  batchLogTimer: null,
+  batchLogRequest: null,
+  batchTrackedId: null,
+  batchSubmitting: false,
 };
 
 const qs = (selector, root = document) => root.querySelector(selector);
@@ -197,6 +201,7 @@ function switchActionPane(pane) {
   state.activePane = pane;
   qsa(".segment").forEach((button) => button.classList.toggle("active", button.dataset.actionPane === pane));
   qsa(".action-pane").forEach((section) => section.classList.toggle("active", section.dataset.pane === pane));
+  if (pane === "batch") loadBatchLogs();
   if (pane === "schedule") {
     loadSchedules().catch((error) => showNotice(`加载定时任务失败：${error.message}`, "error"));
   }
@@ -351,6 +356,7 @@ async function loadBootstrap({ quiet = false } = {}) {
     await loadAccountPage(state.accountPage);
     if (!quiet) showNotice("");
     loadJobs();
+    loadBatchLogs();
   } catch (error) {
     const detail = error.status === 401
       ? "Telegram 登录信息已过期，请完全关闭后从机器人的“打开”按钮重新进入"
@@ -913,19 +919,123 @@ function batchFieldMode() {
   qsa(".text-only").forEach((node) => node.classList.toggle("hidden", type !== "send"));
 }
 
+function batchResultText(item) {
+  if (item.error) return item.error;
+  const result = item.result || {};
+  const labels = { already_member: "已在群组中", request_sent: "入群申请已提交，等待审批", joined: "已加入" };
+  if (labels[result.status]) return labels[result.status];
+  if (result.message_id) return `消息 ID：${result.message_id}`;
+  return Object.entries(result).map(([key, value]) => `${key}: ${String(value)}`).join(" · ") || "执行成功";
+}
+
+function renderBatchLogs(jobs) {
+  const list = qs("#batchLogs");
+  const existing = new Map(qsa("details", list).map((node) => [node.dataset.jobId, node]));
+  const firstLoad = existing.size === 0;
+  const shell = qs(".shell");
+  const page = document.scrollingElement;
+  const shellTop = shell?.scrollTop;
+  const pageTop = page?.scrollTop;
+  const types = { send: "发送消息", subscribe: "关注频道/群", react: "添加反应", unreact: "取消反应", view_post: "浏览帖子", forward: "转发消息" };
+  jobs.forEach((job, index) => {
+    const id = String(job.id);
+    let detail = existing.get(id);
+    if (!detail) {
+      detail = document.createElement("details");
+      detail.className = "batch-log-job";
+      detail.dataset.jobId = id;
+      detail.open = (firstLoad && index === 0) || job.id === state.batchTrackedId;
+      detail.innerHTML = '<summary></summary><div class="batch-log-items"></div>';
+    }
+    existing.delete(id);
+    const ok = job.items.filter((item) => item.status === "ok").length;
+    const failed = job.items.filter((item) => item.status === "failed").length;
+    const running = job.status === "running";
+    const rows = job.items.map((item) => `<div class="batch-log-item ${item.status === "ok" ? "success" : "failure"}"><strong>账号 #${escapeHtml(item.account_id ?? "已删除")} · ${item.status === "ok" ? "成功" : "失败"}</strong><span>${escapeHtml(item.target || "")}</span><p>${escapeHtml(batchResultText(item))}</p></div>`).join("");
+    const remaining = job.remaining_accounts.map((id) => `<div class="batch-log-item"><strong>账号 #${Number(id)} · ${running ? "等待执行 / 执行中" : "结果未记录，请核对"}</strong></div>`).join("");
+    const summaryHtml = `<strong>任务 #${Number(job.id)} · ${escapeHtml(types[job.type.replace("webapp_", "")] || job.type)}</strong><span class="status ${statusClass(job.status)}">${escapeHtml(statusLabel(job.status))}</span><small>${escapeHtml(formatTime(job.started_at))} · 成功 ${ok} / 失败 ${failed} / 共 ${Number(job.total)}${job.remaining_accounts.length ? ` · ${running ? "待完成" : "未记录"} ${job.remaining_accounts.length}` : ""}</small>`;
+    const itemsHtml = `${job.error ? `<p class="job-error">${escapeHtml(job.error)}</p>` : ""}${rows}${remaining || (rows ? "" : '<p class="muted">等待执行结果…</p>')}`;
+    // Keep the scroll container and disclosure element alive across polling.
+    // Comparing the generated strings also avoids resetting unchanged content.
+    if (detail._summaryHtml !== summaryHtml) {
+      qs("summary", detail).innerHTML = summaryHtml;
+      detail._summaryHtml = summaryHtml;
+    }
+    if (detail._itemsHtml !== itemsHtml) {
+      const items = qs(".batch-log-items", detail);
+      const top = items.scrollTop;
+      const left = items.scrollLeft;
+      items.innerHTML = itemsHtml;
+      items.scrollTop = top;
+      items.scrollLeft = left;
+      detail._itemsHtml = itemsHtml;
+    }
+    if (list.children[index] !== detail) list.insertBefore(detail, list.children[index] || null);
+  });
+  existing.forEach((detail) => detail.remove());
+  qsa(".empty-state", list).forEach((node) => node.remove());
+  if (!jobs.length) list.innerHTML = '<div class="empty-state">暂无批量任务记录</div>';
+  if (shell && shell.scrollTop !== shellTop) shell.scrollTop = shellTop;
+  if (page && page.scrollTop !== pageTop) page.scrollTop = pageTop;
+  const running = jobs.some((job) => job.status === "running");
+  const button = qs("#batchForm button[type=submit]");
+  const busy = running || state.batchSubmitting;
+  if (busy !== button.disabled) setBusy(button, busy, "任务运行中…");
+  const tracked = jobs.find((job) => job.id === state.batchTrackedId);
+  if (tracked && tracked.status !== "running") {
+    state.batchTrackedId = null;
+    showNotice(`任务 #${tracked.id} ${statusLabel(tracked.status)}：成功 ${tracked.items.filter((item) => item.status === "ok").length}，失败 ${tracked.items.filter((item) => item.status === "failed").length}${tracked.error ? `；${tracked.error}` : ""}`, tracked.status === "finished" ? "ok" : "error");
+    loadJobs();
+  }
+  return running;
+}
+
+function loadBatchLogs() {
+  if (state.batchLogRequest) return state.batchLogRequest;
+  window.clearTimeout(state.batchLogTimer);
+  state.batchLogRequest = (async () => {
+    let running = Boolean(state.batchTrackedId);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15000);
+    try {
+      const data = await api("/batch/jobs", { signal: controller.signal });
+      running = renderBatchLogs(data.jobs);
+      qs("#batchLogHint").textContent = running ? "任务在后台执行，每 3 秒更新日志；关闭页面不会停止任务。" : "显示最近 8 次任务，展开可查看每个账号的结果。";
+    } catch (error) {
+      qs("#batchLogHint").textContent = `日志暂时无法获取：${error.message}。这不代表任务失败，将自动重试，请勿重复提交。`;
+    } finally {
+      window.clearTimeout(timeout);
+      state.batchLogRequest = null;
+      if (running || (state.activeView === "actions" && state.activePane === "batch")) {
+        state.batchLogTimer = window.setTimeout(loadBatchLogs, 3000);
+      }
+    }
+  })();
+  return state.batchLogRequest;
+}
+
 async function submitBatch(event) {
   event.preventDefault();
+  if (state.batchSubmitting || state.batchTrackedId) return;
   const button = event.submitter;
   const data = Object.fromEntries(new FormData(event.currentTarget).entries());
   const payload = { ...data, account_mode: "range", start_id: Number(data.start_id), count: Number(data.count), message_id: data.message_id ? Number(data.message_id) : undefined };
-  setBusy(button, true, "任务运行中…");
+  state.batchSubmitting = true;
+  setBusy(button, true, "正在提交…");
   try {
     const result = await api("/batch/run", { method: "POST", body: JSON.stringify(payload) });
+    state.batchTrackedId = result.job_id;
     showNotice(result.message, "ok");
-    await loadBootstrap({ quiet: true });
-    await loadJobs();
-  } catch (error) { showNotice(`批量任务失败：${error.message}`, "error"); }
-  finally { setBusy(button, false); }
+  } catch (error) {
+    showNotice(error.status ? `提交被拒绝：${error.message}` : "提交响应未收到，任务可能已在后台开始。请先查看下方日志，勿重复提交。", "error");
+  } finally {
+    state.batchSubmitting = false;
+    if (!state.batchTrackedId) setBusy(button, false);
+    // A failed refresh must not change a submitted task into a failed task.
+    if (state.batchLogRequest) await state.batchLogRequest;
+    await loadBatchLogs();
+    loadJobs();
+  }
 }
 
 async function submitTarget(event) {
@@ -1148,6 +1258,7 @@ qs("#refreshBtn").addEventListener("click", () => loadBootstrap());
 qs("#securityCheckBtn").addEventListener("click", runSecurityCheck);
 qs("#monitorToggleBtn").addEventListener("click", toggleMonitor);
 qs("#reloadJobsBtn").addEventListener("click", loadJobs);
+qs("#reloadBatchLogsBtn").addEventListener("click", loadBatchLogs);
 qs("#searchBtn").addEventListener("click", searchAccounts);
 qs("#accountSearch").addEventListener("input", (event) => {
   if (!event.currentTarget.value) loadAccountPage(1, { query: "" }).catch((error) => showNotice(`加载账号失败：${error.message}`, "error"));

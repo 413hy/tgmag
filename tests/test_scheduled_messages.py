@@ -78,6 +78,8 @@ def test_interval_schedule_skips_missed_ticks_without_bursting() -> None:
     [
         {"schedule_type": "once", "run_at": "2026-08-14T23:00:00+00:00"},
         {"schedule_type": "interval", "interval_minutes": 0},
+        {"schedule_type": "interval", "interval_minutes": 1.5},
+        {"schedule_type": "interval", "interval_minutes": True},
         {"schedule_type": "daily", "daily_time": "25:00"},
         {"schedule_type": "unknown"},
     ],
@@ -302,16 +304,23 @@ def test_restart_recovers_enabled_and_paused_running_tasks_separately() -> None:
             login_email_window_hours=0,
         )
     )
-    for schedule_id, enabled in ((101, True), (102, False)):
+    for schedule_id, enabled, schedule_type, due in (
+        (101, True, "once", False),
+        (102, False, "once", False),
+        (103, True, "once", True),
+        (104, True, "interval", True),
+    ):
         sync_session.add(
             ScheduledMessage(
                 id=schedule_id,
                 account_id=11,
                 target_ref="@target",
                 message_text="message",
-                schedule_type="once",
+                schedule_type=schedule_type,
                 timezone="Asia/Shanghai",
-                next_run_at=now + timedelta(hours=1),
+                interval_minutes=30 if schedule_type == "interval" else None,
+                next_run_at=now + timedelta(hours=-1 if due else 1),
+                last_run_at=now - timedelta(minutes=20),
                 is_enabled=enabled,
                 status="running",
                 run_count=0,
@@ -327,16 +336,22 @@ def test_restart_recovers_enabled_and_paused_running_tasks_separately() -> None:
         async def __aexit__(self, exc_type, exc, traceback):
             return False
 
-        async def execute(self, statement):
-            return sync_session.execute(statement)
+        async def scalars(self, statement):
+            return sync_session.scalars(statement)
 
         async def commit(self):
             sync_session.commit()
 
     runner = ScheduledMessageRunner(lambda: AsyncSessionAdapter(), SimpleNamespace())
 
-    assert asyncio.run(runner.recover_interrupted()) == 2
+    assert asyncio.run(runner.recover_interrupted()) == 4
     assert sync_session.get(ScheduledMessage, 101).status == "scheduled"
     assert sync_session.get(ScheduledMessage, 102).status == "paused"
     assert "自动恢复" in (sync_session.get(ScheduledMessage, 101).last_error or "")
+    once_due = sync_session.get(ScheduledMessage, 103)
+    assert once_due.status == "failed" and not once_due.is_enabled
+    assert "结果未知" in once_due.last_error
+    recurring_due = sync_session.get(ScheduledMessage, 104)
+    assert recurring_due.status == "scheduled" and recurring_due.is_enabled
+    assert recurring_due.next_run_at.replace(tzinfo=UTC) > now
     sync_session.close()

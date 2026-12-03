@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <title>TGMAG 控制台</title>
-    <link rel="stylesheet" href="/mini-app/static/styles.css?v=20260815-schedule1" />
+    <link rel="stylesheet" href="/mini-app/static/styles.css?v=20261008-batch1" />
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
   </head>
   <body data-view="dashboard">
@@ -168,6 +168,11 @@
                 <button class="primary-button" type="submit">确认运行任务</button>
               </form>
             </div>
+            <div class="panel batch-log-panel">
+              <div class="section-heading"><h3>批量任务日志</h3><button id="reloadBatchLogsBtn" class="secondary-button" type="button">刷新日志</button></div>
+              <p id="batchLogHint" class="muted">显示最近 8 次任务，执行中自动更新。展开可查看每个账号的结果。</p>
+              <div id="batchLogs" aria-live="polite"><div class="empty-state">暂无任务记录</div></div>
+            </div>
           </section>
 
           <section class="action-pane" data-pane="schedule">
@@ -232,6 +237,6 @@
         <button class="tab" type="button" data-view="settings"><span>⚙</span><small>设置</small></button>
       </nav>
     </div>
-    <script src="/mini-app/static/app.js?v=20260831-full-phone1"></script>
+    <script src="/mini-app/static/app.js?v=20261008-batch-scroll2"></script>
   </body>
 </html>

@@ -311,3 +311,15 @@ button:disabled { opacity: .55; cursor: wait; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; scroll-behavior: auto !important; transition: none !important; }
 }
+
+.batch-log-panel { margin-top: 20px; }
+.batch-log-panel .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.batch-log-job { margin-top: 12px; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.batch-log-job summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px; cursor: pointer; }
+.batch-log-job summary small { width: 100%; color: var(--muted); }
+.batch-log-items { max-height: 420px; overflow-y: auto; padding: 0 12px 12px; }
+.batch-log-item { padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.batch-log-item strong, .batch-log-item span { display: block; }
+.batch-log-item span, .batch-log-item p { font-size: 12px; margin: 5px 0 0; }
+.batch-log-item.success strong { color: var(--success); }
+.batch-log-item.failure strong { color: var(--danger); }

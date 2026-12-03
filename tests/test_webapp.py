@@ -300,7 +300,7 @@ def test_mini_app_actions_enable_compact_view_specific_layout() -> None:
     styles = Path("app/webapp/static/styles.css").read_text(encoding="utf-8")
 
     assert '<body data-view="dashboard">' in index
-    assert "20260831-full-phone1" in index
+    assert "/mini-app/static/app.js?v=" in index
     assert 'account.phone || "完整号码不可用"' in script
     assert "完整手机号" in script
     assert "document.body.dataset.view = view" in script
